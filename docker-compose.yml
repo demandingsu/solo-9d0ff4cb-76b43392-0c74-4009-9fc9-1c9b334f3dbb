@@ -1,0 +1,18 @@
+services:
+  api:
+    build: .
+    image: rehearsal-scheduler:latest
+    container_name: rehearsal-scheduler
+    ports:
+      - "8000:8000"
+    volumes:
+      - rehearsal-data:/data
+    environment:
+      REHEARSAL_DB: /data/rehearsal.db
+      # 演示“排程期间更新时长”时可调大（秒），生产保持 0
+      REHEARSAL_JOB_DELAY: "0"
+      REHEARSAL_POLL_INTERVAL: "0.1"
+    restart: unless-stopped
+
+volumes:
+  rehearsal-data:
