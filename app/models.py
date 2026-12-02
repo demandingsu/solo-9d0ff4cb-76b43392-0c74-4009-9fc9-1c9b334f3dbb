@@ -29,6 +29,21 @@ class CueOut(BaseModel):
     extra_cap: int
 
 
+class CueRevisionItemIn(CueIn):
+    original_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="保留提示的原号；新增提示不填。每个原号只能使用一次。",
+    )
+
+
+class CueRevisionIn(BaseModel):
+    revision: int = Field(
+        ge=0, description="取表时得到的提示表版次（GET /api/cues/revision）"
+    )
+    cues: list[CueRevisionItemIn] = Field(min_length=1, max_length=100)
+
+
 class ChangeIn(BaseModel):
     actor: str = Field(min_length=1, max_length=80)
     exit_cue: int = Field(description="离台提示号（cue id）")
@@ -49,9 +64,47 @@ class ChangeOut(BaseModel):
     created_seq: int
 
 
+class CueRevisionCueOut(CueOut):
+    original_id: Optional[int] = Field(
+        default=None, description="该提示的原号；新增提示为 null"
+    )
+
+
+class CueRevisionOut(BaseModel):
+    revision: int = Field(description="改表后的新版次")
+    cues: list[CueRevisionCueOut]
+    changes: list[ChangeOut] = Field(
+        default=[], description="改表后的换装（提示号已按新顺序更新）"
+    )
+
+
+class CueRevisionContext(BaseModel):
+    revision: int = Field(description="当前提示表版次，改表时原样带回")
+    cues: list[CueRevisionCueOut]
+
+
+class RevisionConflictDetail(BaseModel):
+    """409 body when a revision is stale or would orphan/invert references."""
+
+    code: str
+    message: str
+    revision: Optional[int] = Field(
+        default=None, description="当前（未改变的）提示表版次"
+    )
+    current_revision: Optional[int] = Field(
+        default=None, description="仅 cue_table_changed 时给出"
+    )
+    affected_changes: list[ChangeOut] = Field(default=[])
+
+
+class CueRevisionConflict(BaseModel):
+    detail: RevisionConflictDetail
+
+
 class ExtraEntry(BaseModel):
     cue_id: int
     extra_seconds: int
+    cue_key: Optional[int] = None
 
 
 class TimelineEntry(BaseModel):
@@ -59,6 +112,7 @@ class TimelineEntry(BaseModel):
     scheduled_second: int
     extra_seconds: int
     adjusted_second: int
+    cue_key: Optional[int] = None
 
 
 class Assignment(BaseModel):
@@ -86,3 +140,6 @@ class ScheduleJobOut(BaseModel):
     created_at: str
     finished_at: Optional[str] = None
     hint: Optional[str] = None
+    cue_revision: Optional[int] = Field(
+        default=None, description="本次结果所依据的提示表版次"
+    )

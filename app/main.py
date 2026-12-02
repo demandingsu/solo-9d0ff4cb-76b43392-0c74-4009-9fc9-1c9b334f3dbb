@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Response, status
 
 from . import database as db
 from .models import (
@@ -12,6 +13,11 @@ from .models import (
     ChangeOut,
     CueBulkIn,
     CueOut,
+    CueRevisionContext,
+    CueRevisionConflict,
+    CueRevisionCueOut,
+    CueRevisionIn,
+    CueRevisionOut,
     DurationPatch,
     MAX_CHANGES,
     ScheduleJobOut,
@@ -32,9 +38,11 @@ app = FastAPI(
         "舞台提示补时与单人服装助理换装调度。可在最多三个提示前加整秒补时"
         "（每处上限 0-20 秒），补时顺延该提示及后续提示；最多登记六次换装，"
         "返回总补时最少的安排与每次换装的起止秒；排程期间时长更新会被自动纳入，"
-        "结果发出后数据再变则标记 stale 并提示重排。"
+        "结果发出后数据再变则标记 stale 并提示重排。提示表支持带版次的改表："
+        "保留的提示注明原号并跟随原提示移动，已登记的离台/返场引用随之更新；"
+        "涉及被删除提示或次序颠倒的改表会被拒绝并列出受影响换装。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -62,8 +70,16 @@ def _validate_cue_refs(conn, exit_cue: int, return_cue: int) -> None:
         )
 
 
+def _conflict(code: str, message: str, **extra: Any) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": code, "message": message, **extra},
+    )
+
+
 def _job_to_out(row: dict) -> ScheduleJobOut:
-    current_version = db.get_version(db.connect())
+    with db.connect() as version_conn:
+        current_version = db.get_version(version_conn)
     stale = current_version != row["input_version"]
     hint = None
     if row["status"] in ("pending", "running") and stale:
@@ -76,6 +92,12 @@ def _job_to_out(row: dict) -> ScheduleJobOut:
             f"本结果基于版本 {row['input_version']} 的数据，当前版本为 "
             f"{current_version}，时长或提示已变化；请调用 POST /api/schedules 重新排程。"
         )
+    snapshot: dict = {}
+    if row["snapshot_json"]:
+        try:
+            snapshot = json.loads(row["snapshot_json"])
+        except json.JSONDecodeError:
+            snapshot = {}
     return ScheduleJobOut(
         id=row["id"],
         status=row["status"],
@@ -96,6 +118,7 @@ def _job_to_out(row: dict) -> ScheduleJobOut:
         created_at=row["created_at"],
         finished_at=row["finished_at"],
         hint=hint,
+        cue_revision=snapshot.get("cue_revision"),
     )
 
 
@@ -112,19 +135,45 @@ def root() -> dict:
             "per_cue_cap_max": 20,
             "max_changes": MAX_CHANGES,
             "extra_unit": "whole seconds",
+            "cue_revision": "GET /api/cues/revision, submit via POST /api/cues/revision",
         },
     }
 
 
 @app.get("/api/cues", response_model=list[CueOut], tags=["cues"])
-def get_cues() -> list[dict]:
+def get_cues(response: Response) -> list[dict]:
     with db.connect() as conn:
+        response.headers["X-Cue-Revision"] = str(db.get_cue_revision(conn))
         return db.list_cues(conn)
+
+
+@app.get(
+    "/api/cues/revision",
+    response_model=CueRevisionContext,
+    tags=["cues"],
+)
+def get_cue_revision_context() -> CueRevisionContext:
+    """取当前提示表与版次；改表时把 ``revision`` 原样带回。"""
+    with db.connect() as conn:
+        revision = db.get_cue_revision(conn)
+        cues = db.list_cues(conn)
+    return CueRevisionContext(
+        revision=revision,
+        cues=[
+            CueRevisionCueOut(
+                id=cue["id"],
+                scheduled_second=cue["scheduled_second"],
+                extra_cap=cue["extra_cap"],
+                original_id=cue["id"],
+            )
+            for cue in cues
+        ],
+    )
 
 
 @app.put("/api/cues", response_model=list[CueOut], tags=["cues"])
 def put_cues(payload: CueBulkIn) -> list[dict]:
-    """整套替换舞台提示（提示号按顺序为 1..n）。"""
+    """整套替换舞台提示（旧入口：提示号按位置 1..n 对应，引用按位置解释）。"""
     with db.write_lock(), db.connect() as conn:
         changes = db.list_changes(conn)
         n_new = len(payload.cues)
@@ -154,6 +203,161 @@ def put_cues(payload: CueBulkIn) -> list[dict]:
         )
         conn.commit()
         return rows
+
+
+@app.post(
+    "/api/cues/revision",
+    response_model=CueRevisionOut,
+    responses={
+        status.HTTP_409_CONFLICT: {
+            "model": CueRevisionConflict,
+            "description": (
+                "提示表已改（cue_table_changed，需重取），或改表会删除被引用提示"
+                "（revision_deletes_referenced_cue）/使离台不再早于返场"
+                "（revision_inverts_change_window），后者带 affected_changes。"
+            ),
+        }
+    },
+    tags=["cues"],
+)
+def revise_cues(payload: CueRevisionIn) -> CueRevisionOut:
+    """按新顺序改表；保留提示带 ``original_id``，每个原号只用一次。
+
+    * ``revision`` 必须是取表时的版次；表已改则 409 并提示重取。
+    * 删除被换装引用的提示，或使离台不再早于返场，则 409 列出受影响换装，
+      原表与引用保持不变。
+    * 只改试穿时长不会推进提示表版次，所以不会让本请求的草稿过期；本请求也
+      不会触碰 ``duration_seconds``。
+    """
+    with db.write_lock(), db.connect() as conn:
+        current_revision = db.get_cue_revision(conn)
+        if payload.revision != current_revision:
+            raise _conflict(
+                "cue_table_changed",
+                (
+                    f"提示表已改为版次 {current_revision}（提交的草稿基于版次 "
+                    f"{payload.revision}），请重新调用 GET /api/cues/revision 取表后再改。"
+                ),
+                current_revision=current_revision,
+            )
+
+        current_cues = db.list_cues(conn)
+        by_number = {cue["id"]: cue for cue in current_cues}
+        if not current_cues:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="尚未设置舞台提示，请先调用 PUT /api/cues。",
+            )
+
+        # --- validate original ids: known, unique, and retained ----------- #
+        used_originals: dict[int, int] = {}
+        for position, item in enumerate(payload.cues, start=1):
+            if item.original_id is None:
+                continue
+            if item.original_id not in by_number:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"第 {position} 条提示的 original_id={item.original_id} "
+                        f"不在当前提示表 1..{len(current_cues)} 中。"
+                    ),
+                )
+            if item.original_id in used_originals:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"原号 {item.original_id} 被重复使用（第 "
+                        f"{used_originals[item.original_id]} 条和第 {position} 条）。"
+                    ),
+                )
+            used_originals[item.original_id] = position
+
+        plan: list[dict[str, Any]] = []
+        retained_positions: dict[int, int] = {}
+        retained_originals: dict[int, int] = {}
+        for position, item in enumerate(payload.cues, start=1):
+            key = None
+            if item.original_id is not None:
+                key = by_number[item.original_id]["cue_key"]
+                retained_positions[key] = position
+                retained_originals[key] = item.original_id
+            plan.append(
+                {
+                    "cue_key": key,
+                    "scheduled_second": item.scheduled_second,
+                    "extra_cap": item.extra_cap,
+                }
+            )
+
+        # --- validate every registered reference against the new table --- #
+        changes = db.list_changes(conn)
+        dropped_refs = [
+            change
+            for change in changes
+            if change["exit_key"] not in retained_positions
+            or change["return_key"] not in retained_positions
+        ]
+        inverted_refs = [
+            change
+            for change in changes
+            if change["exit_key"] in retained_positions
+            and change["return_key"] in retained_positions
+            and retained_positions[change["exit_key"]]
+            >= retained_positions[change["return_key"]]
+        ]
+
+        def _affected(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": change["id"],
+                    "actor": change["actor"],
+                    "exit_cue": change["exit_cue"],
+                    "return_cue": change["return_cue"],
+                    "duration_seconds": change["duration_seconds"],
+                    "created_seq": change["created_seq"],
+                }
+                for change in rows
+            ]
+
+        if dropped_refs:
+            raise _conflict(
+                "revision_deletes_referenced_cue",
+                (
+                    "改表会删除仍被换装引用的提示；原表与引用保持不变。"
+                    "受影响的换装见 affected_changes，可先调整或删除后再改表。"
+                ),
+                revision=current_revision,
+                affected_changes=_affected(dropped_refs),
+            )
+        if inverted_refs:
+            raise _conflict(
+                "revision_inverts_change_window",
+                (
+                    "改表后部分换装的离台提示不再早于返场提示；原表与引用保持不变。"
+                    "受影响的换装见 affected_changes，可先调整或删除后再改表。"
+                ),
+                revision=current_revision,
+                affected_changes=_affected(inverted_refs),
+            )
+
+        rows = db.apply_cue_revision(conn, plan, retained_positions)
+        changes = db.list_changes(conn)
+        revision = db.get_cue_revision(conn)
+        conn.commit()
+
+    return CueRevisionOut(
+        revision=revision,
+        cues=[
+            CueRevisionCueOut(
+                id=cue["id"],
+                scheduled_second=cue["scheduled_second"],
+                extra_cap=cue["extra_cap"],
+                original_id=retained_originals.get(cue["cue_key"]),
+            )
+            for cue in rows
+        ],
+        changes=changes,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -230,8 +434,14 @@ def create_schedule() -> dict:
             )
         changes = db.list_changes(conn)
         version = db.get_version(conn)
+        cue_revision = db.get_cue_revision(conn)
         snapshot = json.dumps(
-            {"version": version, "cues": cues, "changes": changes},
+            {
+                "version": version,
+                "cue_revision": cue_revision,
+                "cues": cues,
+                "changes": changes,
+            },
             ensure_ascii=False,
         )
         job_id = db.create_job(conn, version, snapshot)
